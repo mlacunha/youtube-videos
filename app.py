@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import threading
+import uuid
+import webbrowser
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from flask import Flask, jsonify, render_template, request, send_file
+import yt_dlp
+
+BASE_DIR = Path(__file__).resolve().parent
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+app = Flask(__name__)
+
+STANDARD_RESOLUTIONS = [2160, 1440, 1080, 720, 480, 360, 240, 144]
+RESOLUTION_LABELS = {
+    2160: "2160p (4K)",
+    1440: "1440p (2K)",
+    1080: "1080p (Full HD)",
+    720: "720p (HD)",
+    480: "480p (SD)",
+    360: "360p",
+    240: "240p",
+    144: "144p",
+}
+
+
+@dataclass
+class DownloadJob:
+    job_id: str
+    url: str
+    resolution: str
+    status: str = "queued"
+    percent: float = 0.0
+    speed: str = ""
+    eta: str = ""
+    title: str = ""
+    filepath: str | None = None
+    filename: str | None = None
+    error: str | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "job_id": self.job_id,
+                "url": self.url,
+                "resolution": self.resolution,
+                "status": self.status,
+                "percent": round(self.percent, 1),
+                "speed": self.speed,
+                "eta": self.eta,
+                "title": self.title,
+                "filename": self.filename,
+                "download_url": f"/api/file/{self.job_id}" if self.status == "completed" and self.filepath else None,
+                "error": self.error,
+            }
+
+
+JOBS: dict[str, DownloadJob] = {}
+JOBS_LOCK = threading.Lock()
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    """Validate that the URL points to YouTube."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    allowed_hosts = {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be",
+    }
+    return host in allowed_hosts
+
+
+def format_duration(seconds: int | float | None) -> str:
+    if not seconds:
+        return "--:--"
+    total = int(seconds)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_speed(speed_bytes: float | None) -> str:
+    if not speed_bytes or speed_bytes <= 0:
+        return ""
+    if speed_bytes >= 1024 * 1024:
+        return f"{speed_bytes / (1024 * 1024):.1f} MB/s"
+    return f"{speed_bytes / 1024:.0f} KB/s"
+
+
+def format_eta(eta_seconds: int | float | None) -> str:
+    if eta_seconds is None or eta_seconds < 0:
+        return ""
+    total = int(eta_seconds)
+    mins, secs = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def sanitize_resolution(resolution: str) -> str:
+    res = (resolution or "best").strip().lower()
+    if res == "best":
+        return "best"
+    if res.isdigit() and int(res) in STANDARD_RESOLUTIONS:
+        return res
+    raise ValueError("Resolução inválida. Escolha entre as resoluções suportadas.")
+
+
+def extract_available_resolutions(info: dict[str, Any]) -> list[dict[str, Any]]:
+    formats = info.get("formats") or []
+    heights = set()
+    for fmt in formats:
+        vcodec = fmt.get("vcodec")
+        height = fmt.get("height")
+        if vcodec and vcodec != "none" and isinstance(height, int) and height > 0:
+            heights.add(height)
+
+    options: list[dict[str, Any]] = [
+        {"value": "best", "label": "Melhor qualidade disponível (MP4)"}
+    ]
+    matched_heights = [h for h in STANDARD_RESOLUTIONS if h in heights]
+    if not matched_heights and heights:
+        max_h = max(heights)
+        matched_heights = [h for h in STANDARD_RESOLUTIONS if h <= max_h]
+
+    for h in matched_heights:
+        options.append({
+            "value": str(h),
+            "label": RESOLUTION_LABELS.get(h, f"{h}p"),
+        })
+    return options
+
+
+def build_format_selector(resolution: str) -> tuple[str, list[str]]:
+    if resolution == "best":
+        fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        fmt_sort = ["ext:mp4:m4a", "vcodec:h264"]
+        return fmt, fmt_sort
+
+    height = int(resolution)
+    fmt = (
+        f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={height}]+bestaudio/"
+        f"best[height<={height}][ext=mp4]/best[height<={height}]"
+    )
+    fmt_sort = [f"res:{height}", "ext:mp4:m4a", "vcodec:h264"]
+    return fmt, fmt_sort
+
+
+def run_download_job(job: DownloadJob) -> None:
+    fmt, fmt_sort = build_format_selector(job.resolution)
+    job_dir = DOWNLOADS_DIR / job.job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(job_dir / "%(title).120B [%(resolution)s].%(ext)s")
+
+    def progress_hook(data: dict[str, Any]) -> None:
+        status = data.get("status")
+        with job._lock:
+            if status == "downloading":
+                job.status = "downloading"
+                total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+                downloaded = data.get("downloaded_bytes") or 0
+                if total > 0:
+                    job.percent = min(99.0, (downloaded / total) * 100.0)
+                else:
+                    pct_str = re.sub(r"[^0-9.]", "", str(data.get("_percent_str") or ""))
+                    if pct_str:
+                        job.percent = min(99.0, float(pct_str))
+                job.speed = format_speed(data.get("speed"))
+                job.eta = format_eta(data.get("eta"))
+            elif status == "finished":
+                job.status = "processing"
+                job.percent = 99.0
+                job.speed = ""
+                job.eta = ""
+
+    def postprocessor_hook(data: dict[str, Any]) -> None:
+        if data.get("status") == "finished":
+            filepath = data.get("info_dict", {}).get("filepath")
+            if filepath and Path(filepath).exists():
+                with job._lock:
+                    job.filepath = filepath
+                    job.filename = Path(filepath).name
+
+    ydl_opts: dict[str, Any] = {
+        "format": fmt,
+        "format_sort": fmt_sort,
+        "merge_output_format": "mp4",
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(job.url, download=True)
+            with job._lock:
+                job.title = info.get("title") or "Vídeo do YouTube"
+
+            final_path: Path | None = None
+            if job.filepath and Path(job.filepath).exists():
+                final_path = Path(job.filepath)
+            else:
+                prepared = Path(ydl.prepare_filename(info))
+                mp4_candidate = prepared.with_suffix(".mp4")
+                if mp4_candidate.exists():
+                    final_path = mp4_candidate
+                elif prepared.exists():
+                    final_path = prepared
+                else:
+                    mp4_files = list(job_dir.glob("*.mp4"))
+                    if mp4_files:
+                        final_path = mp4_files[0]
+
+            if not final_path or not final_path.exists():
+                raise RuntimeError("Não foi possível localizar o arquivo MP4 gerado.")
+
+            with job._lock:
+                job.filepath = str(final_path)
+                job.filename = final_path.name
+                job.percent = 100.0
+                job.status = "completed"
+                job.speed = ""
+                job.eta = ""
+    except Exception as exc:
+        with job._lock:
+            job.status = "error"
+            job.error = str(exc) or "Erro inesperado ao baixar o vídeo."
+
+
+@app.get("/")
+def index() -> str:
+    return render_template("index.html")
+
+
+@app.get("/api/health")
+def health() -> Any:
+    return jsonify({
+        "ok": True,
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "downloads_dir": str(DOWNLOADS_DIR),
+    })
+
+
+@app.post("/api/info")
+def video_info() -> Any:
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url") or "").strip()
+
+    if not is_valid_youtube_url(url):
+        return jsonify({"error": "Informe uma URL válida do YouTube (youtube.com ou youtu.be)."}), 400
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        return jsonify({"error": f"Não foi possível obter informações do vídeo: {exc}"}), 422
+
+    return jsonify({
+        "title": info.get("title") or "Vídeo sem título",
+        "uploader": info.get("uploader") or info.get("channel") or "Canal desconhecido",
+        "duration": format_duration(info.get("duration")),
+        "thumbnail": info.get("thumbnail") or "",
+        "resolutions": extract_available_resolutions(info),
+    })
+
+
+@app.post("/api/download")
+def start_download() -> Any:
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url") or "").strip()
+    resolution_raw = str(payload.get("resolution") or "best")
+
+    if not is_valid_youtube_url(url):
+        return jsonify({"error": "Informe uma URL válida do YouTube (youtube.com ou youtu.be)."}), 400
+
+    try:
+        resolution = sanitize_resolution(resolution_raw)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    job_id = uuid.uuid4().hex[:12]
+    job = DownloadJob(job_id=job_id, url=url, resolution=resolution)
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+
+    worker = threading.Thread(target=run_download_job, args=(job,), daemon=True)
+    worker.start()
+
+    return jsonify({"job_id": job_id, "status": job.status}), 202
+
+
+@app.get("/api/progress/<job_id>")
+def download_progress(job_id: str) -> Any:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if not job:
+        return jsonify({"error": "Download não encontrado."}), 404
+    return jsonify(job.to_dict())
+
+
+@app.get("/api/file/<job_id>")
+def download_file(job_id: str) -> Any:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if not job or job.status != "completed" or not job.filepath:
+        return jsonify({"error": "Arquivo ainda não está disponível."}), 404
+
+    filepath = Path(job.filepath)
+    if not filepath.exists():
+        return jsonify({"error": "Arquivo não encontrado no disco."}), 404
+
+    return send_file(
+        filepath,
+        as_attachment=True,
+        download_name=filepath.name,
+        mimetype="video/mp4",
+    )
+
+
+@app.post("/api/shutdown")
+def shutdown_server() -> Any:
+    threading.Timer(0.25, lambda: os._exit(0)).start()
+    return jsonify({"ok": True, "message": "Servidor encerrado."})
+
+
+def is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex((host, port)) == 0
+
+
+if __name__ == "__main__":
+    host = "127.0.0.1"
+    port = int(os.environ.get("PORT", "5055"))
+    url = f"http://{host}:{port}"
+
+    if is_port_in_use(host, port):
+        webbrowser.open(url)
+    else:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        app.run(host=host, port=port, debug=False)
