@@ -3,6 +3,8 @@ const urlInput = document.getElementById("video-url");
 const lookupBtn = document.getElementById("lookup-btn");
 const downloadBtn = document.getElementById("download-btn");
 const resolutionSelect = document.getElementById("resolution-select");
+const audioLangSelect = document.getElementById("audio-lang-select");
+const subtitleLangSelect = document.getElementById("subtitle-lang-select");
 const outputDirInput = document.getElementById("output-dir");
 const browseDirBtn = document.getElementById("browse-dir-btn");
 
@@ -43,21 +45,24 @@ function setBusy(isBusy) {
   downloadBtn.disabled = isBusy;
 }
 
-function populateResolutions(resolutions) {
-  const previous = resolutionSelect.value;
-  resolutionSelect.innerHTML = "";
-  for (const item of resolutions) {
+function populateSelect(selectEl, items, fallbackValue) {
+  const previous = selectEl.value;
+  selectEl.innerHTML = "";
+  for (const item of items) {
     const opt = document.createElement("option");
     opt.value = item.value;
     opt.textContent = item.label;
-    resolutionSelect.appendChild(opt);
+    selectEl.appendChild(opt);
   }
-  const hasPrev = resolutions.some((r) => r.value === previous);
-  if (hasPrev) {
-    resolutionSelect.value = previous;
-  } else if (resolutions.some((r) => r.value === "1080")) {
-    resolutionSelect.value = "1080";
+  if (items.some((i) => i.value === previous)) {
+    selectEl.value = previous;
+  } else if (fallbackValue && items.some((i) => i.value === fallbackValue)) {
+    selectEl.value = fallbackValue;
   }
+}
+
+function populateResolutions(resolutions) {
+  populateSelect(resolutionSelect, resolutions, "1080");
 }
 
 const STORAGE_DIR_KEY = "yt_downloader_output_dir";
@@ -149,6 +154,12 @@ lookupForm.addEventListener("submit", async (event) => {
     if (Array.isArray(data.resolutions) && data.resolutions.length > 0) {
       populateResolutions(data.resolutions);
     }
+    if (Array.isArray(data.audio_languages) && data.audio_languages.length > 0) {
+      populateSelect(audioLangSelect, data.audio_languages, "default");
+    }
+    if (Array.isArray(data.subtitles) && data.subtitles.length > 0) {
+      populateSelect(subtitleLangSelect, data.subtitles, "none");
+    }
   } catch (err) {
     previewEl.classList.add("hidden");
     showError(err.message);
@@ -194,6 +205,8 @@ downloadBtn.addEventListener("click", async () => {
 
   const url = urlInput.value.trim();
   const resolution = resolutionSelect.value;
+  const audioLang = audioLangSelect.value;
+  const subtitleLang = subtitleLangSelect.value;
   const outputDir = outputDirInput.value.trim();
 
   if (!url) {
@@ -209,7 +222,13 @@ downloadBtn.addEventListener("click", async () => {
     const res = await fetch("/api/download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, resolution, output_dir: outputDir }),
+      body: JSON.stringify({
+        url,
+        resolution,
+        audio_lang: audioLang,
+        subtitle_lang: subtitleLang,
+        output_dir: outputDir,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {

@@ -76,6 +76,27 @@ RESOLUTION_LABELS = {
     240: "240p",
     144: "144p",
 }
+LANGUAGE_NAMES = {
+    "pt": "Português",
+    "pt-br": "Português (Brasil)",
+    "pt-pt": "Português (Portugal)",
+    "en": "Inglês",
+    "en-us": "Inglês (EUA)",
+    "en-gb": "Inglês (Reino Unido)",
+    "es": "Espanhol",
+    "es-419": "Espanhol (América Latina)",
+    "fr": "Francês",
+    "de": "Alemão",
+    "it": "Italiano",
+    "ja": "Japonês",
+    "ko": "Coreano",
+    "zh": "Chinês",
+    "zh-hans": "Chinês (Simplificado)",
+    "zh-hant": "Chinês (Tradicional)",
+    "ru": "Russo",
+}
+PRIORITY_AUTO_SUBS = ["pt", "pt-BR", "pt-PT", "en", "es", "fr", "de", "it", "ja", "ko"]
+LANG_CODE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,20}$")
 
 
 @dataclass
@@ -84,6 +105,8 @@ class DownloadJob:
     url: str
     resolution: str
     output_dir: str
+    audio_lang: str = "default"
+    subtitle_lang: str = "none"
     status: str = "queued"
     percent: float = 0.0
     speed: str = ""
@@ -100,6 +123,8 @@ class DownloadJob:
                 "job_id": self.job_id,
                 "url": self.url,
                 "resolution": self.resolution,
+                "audio_lang": self.audio_lang,
+                "subtitle_lang": self.subtitle_lang,
                 "output_dir": self.output_dir,
                 "status": self.status,
                 "percent": round(self.percent, 1),
@@ -200,16 +225,74 @@ def extract_available_resolutions(info: dict[str, Any]) -> list[dict[str, Any]]:
     return options
 
 
-def build_format_selector(resolution: str) -> tuple[str, list[str]]:
+def format_lang_label(code: str, suffix: str = "") -> str:
+    base = LANGUAGE_NAMES.get(code.lower(), code.upper())
+    extra = f" {suffix}" if suffix else ""
+    return f"{base}{extra} ({code})"
+
+
+def sanitize_lang_code(value: str | None, default: str) -> str:
+    code = (value or default).strip()
+    if code in {"default", "none"}:
+        return code
+    if not LANG_CODE_RE.match(code):
+        raise ValueError("Código de idioma inválido.")
+    return code
+
+
+def extract_available_audio_languages(info: dict[str, Any]) -> list[dict[str, str]]:
+    formats = info.get("formats") or []
+    seen: dict[str, str] = {}
+    for fmt in formats:
+        acodec = fmt.get("acodec")
+        lang = fmt.get("language")
+        if acodec and acodec != "none" and isinstance(lang, str) and lang.strip():
+            code = lang.strip()
+            if code not in seen and LANG_CODE_RE.match(code):
+                note = str(fmt.get("format_note") or "").strip()
+                suffix = "- dublado" if "dub" in note.lower() else ""
+                seen[code] = format_lang_label(code, suffix)
+
+    options = [{"value": "default", "label": "Padrão / Original"}]
+    for code in sorted(seen.keys(), key=lambda c: (c != "pt", c != "en", seen[c])):
+        options.append({"value": code, "label": seen[code]})
+    return options
+
+
+def extract_available_subtitles(info: dict[str, Any]) -> list[dict[str, str]]:
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    options = [{"value": "none", "label": "Sem legendas"}]
+    added: set[str] = set()
+
+    for code in sorted(manual.keys()):
+        if code != "live_chat" and LANG_CODE_RE.match(code):
+            options.append({"value": code, "label": format_lang_label(code)})
+            added.add(code)
+
+    for code in PRIORITY_AUTO_SUBS:
+        if code in auto and code not in added and LANG_CODE_RE.match(code):
+            options.append({"value": code, "label": format_lang_label(code, "- automática")})
+            added.add(code)
+
+    return options
+
+
+def build_format_selector(resolution: str, audio_lang: str = "default") -> tuple[str, list[str]]:
+    if audio_lang and audio_lang != "default":
+        audio_sel = f"bestaudio[language={audio_lang}][ext=m4a]/bestaudio[language={audio_lang}]/bestaudio[ext=m4a]/bestaudio"
+    else:
+        audio_sel = "bestaudio[ext=m4a]/bestaudio"
+
     if resolution == "best":
-        fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+        fmt = f"bestvideo[ext=mp4]+{audio_sel}/bestvideo+{audio_sel}/best[ext=mp4]/best"
         fmt_sort = ["ext:mp4:m4a", "vcodec:h264"]
         return fmt, fmt_sort
 
     height = int(resolution)
     fmt = (
-        f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<={height}]+bestaudio/"
+        f"bestvideo[height<={height}][ext=mp4]+{audio_sel}/"
+        f"bestvideo[height<={height}]+{audio_sel}/"
         f"best[height<={height}][ext=mp4]/best[height<={height}]"
     )
     fmt_sort = [f"res:{height}", "ext:mp4:m4a", "vcodec:h264"]
@@ -241,7 +324,7 @@ def build_base_ydl_opts() -> dict[str, Any]:
 
 
 def run_download_job(job: DownloadJob) -> None:
-    fmt, fmt_sort = build_format_selector(job.resolution)
+    fmt, fmt_sort = build_format_selector(job.resolution, job.audio_lang)
     job_dir = Path(job.output_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
     outtmpl = str(job_dir / "%(title).120B [%(resolution)s].%(ext)s")
@@ -284,6 +367,13 @@ def run_download_job(job: DownloadJob) -> None:
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     }
+
+    if job.subtitle_lang and job.subtitle_lang != "none":
+        ydl_opts["writesubtitles"] = True
+        ydl_opts["writeautomaticsub"] = True
+        ydl_opts["subtitleslangs"] = [job.subtitle_lang]
+        ydl_opts["subtitlesformat"] = "srt/vtt/best"
+        ydl_opts["postprocessors"] = [{"key": "FFmpegEmbedSubtitle"}]
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -390,6 +480,8 @@ def video_info() -> Any:
         "duration": format_duration(info.get("duration")),
         "thumbnail": info.get("thumbnail") or "",
         "resolutions": extract_available_resolutions(info),
+        "audio_languages": extract_available_audio_languages(info),
+        "subtitles": extract_available_subtitles(info),
     })
 
 
@@ -398,6 +490,8 @@ def start_download() -> Any:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url") or "").strip()
     resolution_raw = str(payload.get("resolution") or "best")
+    audio_lang_raw = payload.get("audio_lang")
+    subtitle_lang_raw = payload.get("subtitle_lang")
     output_dir_raw = payload.get("output_dir")
 
     if not is_valid_youtube_url(url):
@@ -405,12 +499,21 @@ def start_download() -> Any:
 
     try:
         resolution = sanitize_resolution(resolution_raw)
+        audio_lang = sanitize_lang_code(str(audio_lang_raw) if audio_lang_raw is not None else None, "default")
+        subtitle_lang = sanitize_lang_code(str(subtitle_lang_raw) if subtitle_lang_raw is not None else None, "none")
         output_dir = resolve_output_dir(str(output_dir_raw) if output_dir_raw is not None else None)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
     job_id = uuid.uuid4().hex[:12]
-    job = DownloadJob(job_id=job_id, url=url, resolution=resolution, output_dir=str(output_dir))
+    job = DownloadJob(
+        job_id=job_id,
+        url=url,
+        resolution=resolution,
+        output_dir=str(output_dir),
+        audio_lang=audio_lang,
+        subtitle_lang=subtitle_lang,
+    )
     with JOBS_LOCK:
         JOBS[job_id] = job
 
