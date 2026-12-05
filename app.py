@@ -20,6 +20,14 @@ import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
 
+if sys.stdout is None or sys.stderr is None:
+    log_path = BASE_DIR / "app.log"
+    log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = log_file
+    if sys.stderr is None:
+        sys.stderr = log_file
+
 
 def get_windows_videos_dir() -> Path | None:
     """Return the current user's Windows Videos folder via SHGetKnownFolderPath."""
@@ -220,6 +228,18 @@ def resolve_output_dir(raw_path: str | None) -> Path:
     return target.resolve()
 
 
+def build_base_ydl_opts() -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    if shutil.which("node"):
+        opts["js_runtimes"] = {"node": {}}
+        opts["remote_components"] = ["ejs:github"]
+    return opts
+
+
 def run_download_job(job: DownloadJob) -> None:
     fmt, fmt_sort = build_format_selector(job.resolution)
     job_dir = Path(job.output_dir)
@@ -256,13 +276,11 @@ def run_download_job(job: DownloadJob) -> None:
                     job.filename = Path(filepath).name
 
     ydl_opts: dict[str, Any] = {
+        **build_base_ydl_opts(),
         "format": fmt,
         "format_sort": fmt_sort,
         "merge_output_format": "mp4",
         "outtmpl": outtmpl,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     }
@@ -357,9 +375,7 @@ def video_info() -> Any:
         return jsonify({"error": "Informe uma URL válida do YouTube (youtube.com ou youtu.be)."}), 400
 
     ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
+        **build_base_ydl_opts(),
         "skip_download": True,
     }
     try:
