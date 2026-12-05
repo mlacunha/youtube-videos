@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
 import socket
+import subprocess
+import sys
 import threading
 import uuid
 import webbrowser
@@ -16,8 +19,41 @@ from flask import Flask, jsonify, render_template, request, send_file
 import yt_dlp
 
 BASE_DIR = Path(__file__).resolve().parent
-DOWNLOADS_DIR = BASE_DIR / "downloads"
-DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_windows_videos_dir() -> Path | None:
+    """Return the current user's Windows Videos folder via SHGetKnownFolderPath."""
+    if os.name != "nt":
+        return None
+    try:
+        guid_bytes = uuid.UUID("{18989B1D-99B5-455B-841C-AB7C74E4DDFC}").bytes_le
+        guid_buf = ctypes.create_string_buffer(guid_bytes)
+        path_ptr = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+            guid_buf, 0, None, ctypes.byref(path_ptr)
+        )
+        if hr == 0 and path_ptr.value:
+            resolved = Path(path_ptr.value)
+            ctypes.windll.ole32.CoTaskMemFree(path_ptr)
+            return resolved
+    except Exception:
+        pass
+    fallback = Path.home() / "Videos"
+    return fallback
+
+
+def get_default_downloads_dir() -> Path:
+    if os.name == "nt":
+        videos_dir = get_windows_videos_dir()
+        if videos_dir:
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            return videos_dir
+    fallback = BASE_DIR / "downloads"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+DEFAULT_DOWNLOADS_DIR = get_default_downloads_dir()
 
 app = Flask(__name__)
 
@@ -39,6 +75,7 @@ class DownloadJob:
     job_id: str
     url: str
     resolution: str
+    output_dir: str
     status: str = "queued"
     percent: float = 0.0
     speed: str = ""
@@ -55,12 +92,14 @@ class DownloadJob:
                 "job_id": self.job_id,
                 "url": self.url,
                 "resolution": self.resolution,
+                "output_dir": self.output_dir,
                 "status": self.status,
                 "percent": round(self.percent, 1),
                 "speed": self.speed,
                 "eta": self.eta,
                 "title": self.title,
                 "filename": self.filename,
+                "filepath": self.filepath,
                 "download_url": f"/api/file/{self.job_id}" if self.status == "completed" and self.filepath else None,
                 "error": self.error,
             }
@@ -169,9 +208,21 @@ def build_format_selector(resolution: str) -> tuple[str, list[str]]:
     return fmt, fmt_sort
 
 
+def resolve_output_dir(raw_path: str | None) -> Path:
+    text = (raw_path or "").strip()
+    target = Path(text).expanduser() if text else DEFAULT_DOWNLOADS_DIR
+    if target.exists() and not target.is_dir():
+        raise ValueError("O caminho informado aponta para um arquivo, não uma pasta.")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"Não foi possível acessar ou criar a pasta de destino: {exc}") from exc
+    return target.resolve()
+
+
 def run_download_job(job: DownloadJob) -> None:
     fmt, fmt_sort = build_format_selector(job.resolution)
-    job_dir = DOWNLOADS_DIR / job.job_id
+    job_dir = Path(job.output_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
     outtmpl = str(job_dir / "%(title).120B [%(resolution)s].%(ext)s")
 
@@ -263,8 +314,38 @@ def health() -> Any:
     return jsonify({
         "ok": True,
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "downloads_dir": str(DOWNLOADS_DIR),
+        "downloads_dir": str(DEFAULT_DOWNLOADS_DIR),
     })
+
+
+@app.post("/api/select-folder")
+def select_folder() -> Any:
+    payload = request.get_json(silent=True) or {}
+    initial_dir = str(payload.get("initial_dir") or DEFAULT_DOWNLOADS_DIR).strip()
+    if not Path(initial_dir).is_dir():
+        initial_dir = str(DEFAULT_DOWNLOADS_DIR)
+
+    script = (
+        "import sys, tkinter as tk, tkinter.filedialog as fd; "
+        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
+        "selected = fd.askdirectory(initialdir=sys.argv[1], title='Escolher pasta de destino'); "
+        "print(selected or '')"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, initial_dir],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            return jsonify({"error": "Não foi possível abrir o seletor de pastas."}), 500
+        selected = proc.stdout.strip()
+        return jsonify({"path": selected or None})
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Tempo esgotado ao selecionar pasta."}), 408
+    except Exception as exc:
+        return jsonify({"error": f"Erro ao abrir seletor de pastas: {exc}"}), 500
 
 
 @app.post("/api/info")
@@ -301,17 +382,19 @@ def start_download() -> Any:
     payload = request.get_json(silent=True) or {}
     url = str(payload.get("url") or "").strip()
     resolution_raw = str(payload.get("resolution") or "best")
+    output_dir_raw = payload.get("output_dir")
 
     if not is_valid_youtube_url(url):
         return jsonify({"error": "Informe uma URL válida do YouTube (youtube.com ou youtu.be)."}), 400
 
     try:
         resolution = sanitize_resolution(resolution_raw)
+        output_dir = resolve_output_dir(str(output_dir_raw) if output_dir_raw is not None else None)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
     job_id = uuid.uuid4().hex[:12]
-    job = DownloadJob(job_id=job_id, url=url, resolution=resolution)
+    job = DownloadJob(job_id=job_id, url=url, resolution=resolution, output_dir=str(output_dir))
     with JOBS_LOCK:
         JOBS[job_id] = job
 

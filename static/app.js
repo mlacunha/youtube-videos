@@ -3,6 +3,8 @@ const urlInput = document.getElementById("video-url");
 const lookupBtn = document.getElementById("lookup-btn");
 const downloadBtn = document.getElementById("download-btn");
 const resolutionSelect = document.getElementById("resolution-select");
+const outputDirInput = document.getElementById("output-dir");
+const browseDirBtn = document.getElementById("browse-dir-btn");
 
 const errorBox = document.getElementById("error-box");
 const previewEl = document.getElementById("video-preview");
@@ -58,12 +60,18 @@ function populateResolutions(resolutions) {
   }
 }
 
+const STORAGE_DIR_KEY = "yt_downloader_output_dir";
+
 async function checkHealth() {
   try {
     const res = await fetch("/api/health");
     const data = await res.json();
+    const savedDir = localStorage.getItem(STORAGE_DIR_KEY);
+    if (!outputDirInput.value.trim()) {
+      outputDirInput.value = savedDir || data.downloads_dir || "";
+    }
     if (data.ffmpeg) {
-      ffmpegStatus.textContent = `FFmpeg ativo · Pasta local: ${data.downloads_dir}`;
+      ffmpegStatus.textContent = `FFmpeg ativo · Padrão: ${data.downloads_dir}`;
     } else {
       ffmpegStatus.textContent = "Aviso: FFmpeg não encontrado no PATH (algumas resoluções podem falhar na mesclagem MP4).";
     }
@@ -71,6 +79,41 @@ async function checkHealth() {
     ffmpegStatus.textContent = "Servidor local conectado.";
   }
 }
+
+outputDirInput.addEventListener("change", () => {
+  const val = outputDirInput.value.trim();
+  if (val) {
+    localStorage.setItem(STORAGE_DIR_KEY, val);
+  } else {
+    localStorage.removeItem(STORAGE_DIR_KEY);
+  }
+});
+
+browseDirBtn.addEventListener("click", async () => {
+  clearError();
+  browseDirBtn.disabled = true;
+  browseDirBtn.textContent = "Abrindo...";
+  try {
+    const res = await fetch("/api/select-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initial_dir: outputDirInput.value.trim() }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || "Não foi possível selecionar a pasta.");
+    }
+    if (data.path) {
+      outputDirInput.value = data.path;
+      localStorage.setItem(STORAGE_DIR_KEY, data.path);
+    }
+  } catch (err) {
+    showError(err.message);
+  } finally {
+    browseDirBtn.disabled = false;
+    browseDirBtn.textContent = "Procurar...";
+  }
+});
 
 lookupForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -151,6 +194,7 @@ downloadBtn.addEventListener("click", async () => {
 
   const url = urlInput.value.trim();
   const resolution = resolutionSelect.value;
+  const outputDir = outputDirInput.value.trim();
 
   if (!url) {
     showError("Cole a URL de um vídeo do YouTube.");
@@ -165,7 +209,7 @@ downloadBtn.addEventListener("click", async () => {
     const res = await fetch("/api/download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, resolution }),
+      body: JSON.stringify({ url, resolution, output_dir: outputDir }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -187,7 +231,7 @@ downloadBtn.addEventListener("click", async () => {
           stopPolling();
           setBusy(false);
           downloadBtn.textContent = "Baixar MP4";
-          resultFilename.textContent = job.filename || "video.mp4";
+          resultFilename.textContent = job.filepath || job.filename || "video.mp4";
           saveFileLink.href = job.download_url;
           resultPanel.classList.remove("hidden");
         } else if (job.status === "error") {

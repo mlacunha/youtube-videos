@@ -79,12 +79,14 @@ h1 {
   gap: 18px;
 }
 
-.url-row {
+.url-row,
+.dir-row {
   display: flex;
   gap: 10px;
 }
 
-.url-row input {
+.url-row input,
+.dir-row input {
   flex: 1;
   min-width: 0;
   padding: 12px 14px;
@@ -96,6 +98,7 @@ h1 {
 }
 
 .url-row input:focus,
+.dir-row input:focus,
 select:focus {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
